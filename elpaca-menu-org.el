@@ -59,7 +59,7 @@
           (message "Making org-version")
           (org-make-org-version orgversion gitversion))
         (if (not ,elpaca-menu-org-make-manual)
-            (message "Skipping manaual generation")
+            (message "Skipping manual generation")
           (when (fboundp 'org-make-manual)
             (cd "../doc")
             (message "Making manual")
