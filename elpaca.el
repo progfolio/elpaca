@@ -737,7 +737,7 @@ The first function, if any, which returns non-nil is used." :type 'hook)
        (if (run-hook-with-args-until-success 'elpaca-error-functions e err)
            (throw 'elpaca-abort nil)
          (condition-case err2
-             (elpaca--fail e (format "%s %s" (get (car err) 'error-message) (cdr err)))
+             (elpaca--fail e (format "%s %s" (get (car err) 'error-message) (elpaca--error-message err)))
            (elpaca-error nil)
            (error (signal (car err2) (cdr err2)))))))
     e))
@@ -762,6 +762,13 @@ The first function, if any, which returns non-nil is used." :type 'hook)
 (define-error 'elpaca-recipe-error "Elpaca recipe error" 'elpaca-error)
 (define-error 'elpaca-url-error "Unable to determine recipe URL" 'elpaca-recipe-error)
 (define-error 'elpaca-build-error "Elpaca build error" 'elpaca-error)
+
+(defun elpaca--error-message (err)
+  "Return ERR's condition data as a readable message string."
+  (let ((data (cdr-safe err)))
+    (cond ((stringp data) data)
+          ((and (stringp (car-safe data)) (not (cdr-safe data))) (car data))
+          (t (format "%S" err)))))
 
 (defun elpaca--fail (e &optional reason)
   "Fail E for REASON, signaling an elpaca-build-error."
@@ -820,8 +827,8 @@ E is throttled until a slot opens."
              (elpaca-note e (format "step %s failed" step) :face 'elpaca-failed))
            (elpaca--handle-build-error e err))
           (error
-           (elpaca-note e (format "step %s error: %S" step (cdr err)) :face 'elpaca-failed)
-           (elpaca--fail e (format "Unhandled error in %s: %S" step err))))))))
+           (elpaca-note e (format "step %s error: %s" step (elpaca--error-message err)) :face 'elpaca-failed)
+           (elpaca--fail e (format "Unhandled error in %s: %s" step (elpaca--error-message err)))))))))
 
 (define-obsolete-function-alias 'elpaca--continue-build 'elpaca-continue "0.2.0")
 
@@ -1231,12 +1238,12 @@ ARGS must be a plist including any of the following keywords value pairs:
                      (package (file-name-sans-extension (elpaca<-package e)))
                      (name (concat "\\(?:" (regexp-quote package) "\\(?:-pkg\\)?\\.el\\)\\'")))
                 (or (file-exists-p src)
-                    (signal 'elpaca-error (list e (format "Non-existent source dir: %S" src))))
+                    (signal 'elpaca-error (list (format "Non-existent source dir: %S" src))))
                 (or (car (directory-files src nil (concat "\\`" name)))
                     (car (cl-remove-if-not
                           (lambda (f) (string-match-p (concat "[/\\]" name) f))
                           (elpaca--directory-files-recursively src (concat "\\`[^.z-a]*" name))))
-                    (signal 'elpaca-error (list e (format "Unable to find main elisp file for %S" package)))))))))
+                    (signal 'elpaca-error (list (format "Unable to find main elisp file for %S" package)))))))))
 
 (defun elpaca--parse-version (file)
   "Parse FILE's version via package header or pkg file data."

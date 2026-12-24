@@ -144,6 +144,46 @@
     (should-not (elpaca<-conditions e))
     (should-not (gethash key elpaca--conditions))))
 
+(ert-deftest elpaca--main-file-missing-source-dir ()
+  "Signal elpaca-error with a readable message when source dir is missing."
+  (let* ((src (expand-file-name "elpaca-tests-missing-src" temporary-file-directory))
+         (e (elpaca<--create :id 'foo :package "foo" :source-dir src)))
+    (should-not (file-exists-p src))
+    (let ((err (should-error (elpaca--main-file e) :type 'elpaca-error)))
+      ;; Condition data must be the message itself, not the E struct.
+      (should (stringp (cadr err)))
+      (should (equal (format "Non-existent source dir: %S" src) (cadr err))))))
+
+(ert-deftest elpaca--error-message ()
+  "Extract a readable message from condition ERR data."
+  (should (equal "boom" (elpaca--error-message '(elpaca-error "boom"))))
+  (should (equal "boom" (elpaca--error-message '(error "boom"))))
+  (should (equal "(error 42)" (elpaca--error-message '(error 42))))
+  (should (equal "(wrong-type-argument listp \"x\")"
+                 (elpaca--error-message '(wrong-type-argument listp "x"))))
+  ;; Multi-string data (file errors etc.) must not truncate to the first string:
+  (should (equal "(file-missing \"Opening input file\" \"No such file or directory\" \"/nope\")"
+                 (elpaca--error-message
+                  '(file-missing "Opening input file" "No such file or directory" "/nope")))))
+
+(defun elpaca-tests--erroring-step (e)
+  "Signal an elpaca-error with message \"boom\"."
+  (signal 'elpaca-error (list "boom")))
+
+(ert-deftest elpaca-continue-logs-readable-errors ()
+  "Log step errors with readable messages, not raw condition data."
+  (let ((elpaca-queue-limit nil)
+        (elpaca--queues (list (elpaca-tests--make-init-queue)))
+        (elpaca--event-log nil)
+        (e (elpaca<--create :id 'foo :package "foo"
+                            :build-steps (list #'elpaca-tests--erroring-step))))
+    (should-error (elpaca-continue e) :type 'elpaca-build-error)
+    (let ((messages (delq nil (mapcar (lambda (event)
+                                        (plist-get (elpaca-event<-payload event) :info))
+                                      (reverse (elpaca-event-log 'foo))))))
+      (should (member "step elpaca-tests--erroring-step error: boom" messages))
+      (should (member "Unhandled error in elpaca-tests--erroring-step: boom" messages)))))
+
 (ert-deftest elpaca-finalize-queue-defers-after-init-until-emacs-finishes-init ()
   "Do not run `elpaca-after-init-hook' before Emacs sets `after-init-time'."
   (let* ((after-init-time nil)
