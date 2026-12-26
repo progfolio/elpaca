@@ -839,24 +839,30 @@ E is throttled until a slot opens."
     (time-subtract (if latest (elpaca-event<-time latest) (current-time))
                    (elpaca<-queue-time e))))
 
+(defvar elpaca--creating nil "IDs currently inside `elpaca<-create'.")
+
 (defun elpaca--enqueue (order &optional queue)
   "Add ORDER to QUEUE or current queue. Return E."
-  (if-let* ((id (elpaca--first (or order (signal 'wrong-type-argument
-                                                 '((or symbolp listp) nil)))))
-            ((not after-init-time))
-            (e (elpaca-get id)))
-      (if-let* ((dependents (elpaca<-dependents e)))
-          (warn "%S previously queued as dependency of: %S" id dependents)
-        (warn "Duplicate item ID queued: %S" id))
-    (let* ((e (elpaca<-create order))
-           (q (or queue (car elpaca--queues))))
-      (when (memq id elpaca-ignored-dependencies)
-        (setq elpaca-ignored-dependencies (delq id elpaca-ignored-dependencies)))
-      (when queue (setf (elpaca<-queue-id e) (elpaca-q<-id q)
-                        (elpaca<-init e) (elpaca-q<-type q)))
-      (setf (alist-get id (elpaca-q<-elpacas q)) e)
-      (unless (elpaca<-status e) (elpaca--set-status e 'queued))
-      e)))
+  (let ((id (elpaca--first (or order (signal 'wrong-type-argument
+                                             '((or symbolp listp) nil))))))
+    (if (memq id elpaca--creating) ;; Re-entrant call: return an inert placeholder E.
+        (elpaca<--create :id id :package (symbol-name id) :declaration order :status 'creating)
+      (if-let* (((not after-init-time)) (e (elpaca-get id)))
+          (if-let* ((dependents (elpaca<-dependents e)))
+              (warn "%S previously queued as dependency of: %S" id dependents)
+            (warn "Duplicate item ID queued: %S" id))
+        (push id elpaca--creating)
+        (unwind-protect
+            (let* ((e (elpaca<-create order))
+                   (q (or queue (car elpaca--queues))))
+              (when (memq id elpaca-ignored-dependencies)
+                (setq elpaca-ignored-dependencies (delq id elpaca-ignored-dependencies)))
+              (when queue (setf (elpaca<-queue-id e) (elpaca-q<-id q)
+                                (elpaca<-init e) (elpaca-q<-type q)))
+              (setf (alist-get id (elpaca-q<-elpacas q)) e)
+              (unless (elpaca<-status e) (elpaca--set-status e 'queued))
+              e)
+          (setq elpaca--creating (delq id elpaca--creating)))))))
 
 ;;;###autoload
 (defun elpaca-split-queue (&rest args)
@@ -1376,8 +1382,9 @@ If RECACHE is non-nil, do not use cached dependencies."
              (enqueued (elpaca--queued))
              (finished 0)
              pending)
-        (dolist (dep-id dependencies)
-          (let* ((queued-dep (elpaca-alist-get dep-id enqueued))
+        (dolist (dep-id dependencies)  ;; re-check live on a miss: create can block while other packages commit (#421).
+          (let* ((queued-dep (or (elpaca-alist-get dep-id enqueued)
+                                 (elpaca-get dep-id)))
                  (d (or queued-dep (elpaca--enqueue dep-id q)))
                  (d-status (elpaca<-status d)))
             (when (eq d-status 'failed)
@@ -1591,7 +1598,8 @@ When quit with \\[keyboard-quit], running sub-processes are not stopped."
     (when body (setf (alist-get id (elpaca-q<-forms q)) body))
     (when after-init-time
       (elpaca--maybe-log)
-      (unless (eq (elpaca<-status e) 'failed)
+      ;; `creating' = placeholder for an in-flight create; leave it inert.
+      (unless (memq (elpaca<-status e) '(failed creating))
         (elpaca--unprocess e)
         (elpaca--set-status e 'queued)))
     (cond ((plist-get (elpaca<-recipe e) :wait) (elpaca-wait))

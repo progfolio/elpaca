@@ -144,6 +144,82 @@
     (should-not (elpaca<-conditions e))
     (should-not (gethash key elpaca--conditions))))
 
+(ert-deftest elpaca--enqueue-reentrant-returns-placeholder ()
+  "Re-entrant enqueue during a blocking create returns a placeholder."
+  (let ((elpaca--queues (list (elpaca-tests--make-init-queue)))
+        (elpaca--event-log nil)
+        (elpaca--conditions (make-hash-table :test #'equal))
+        (elpaca--status-subscribers (make-hash-table :test #'eq))
+        (elpaca--creating nil)
+        (after-init-time (current-time))
+        (creates 0)
+        (reentered nil)
+        (returned nil))
+    (cl-letf (((symbol-function 'elpaca<-create)
+               (lambda (order)
+                 (cl-incf creates)
+                 (unless reentered
+                   (setq reentered t)
+                   ;; Simulate a process sentinel re-entering enqueue
+                   ;; while the real create blocks in a menu lookup.
+                   (push (elpaca--enqueue 'compat) returned))
+                 (let ((id (elpaca--first order)))
+                   (elpaca<--create :id id :package (symbol-name id)
+                                    :declaration order)))))
+      (push (elpaca--enqueue 'compat) returned))
+    (should (= 1 creates))
+    (should-not elpaca--creating)
+    (should (= 1 (length (elpaca--queued))))
+    ;; The re-entrant caller received an inert placeholder, not a second E.
+    (should (eq 'creating (elpaca<-status (cadr returned))))
+    (should (eq 'queued (elpaca<-status (car returned))))))
+
+(ert-deftest elpaca-queue-dependencies-reuses-dep-committed-mid-dolist ()
+  "A dependency committed while the dolist blocks is reused, not re-created."
+  (let ((elpaca--queues (list (elpaca-tests--make-init-queue)))
+        (elpaca--event-log nil)
+        (elpaca--conditions (make-hash-table :test #'equal))
+        (elpaca--status-subscribers (make-hash-table :test #'eq))
+        (elpaca--creating nil)
+        (elpaca-ignored-dependencies nil)
+        (after-init-time (current-time))
+        (e-magit (elpaca<--create :id 'magit :package "magit"
+                                  :dependencies '((cond-let . "0") (llama . "0"))))
+        (e-llama-stub nil)
+        (llama-creates 0)
+        (processed nil))
+    (cl-letf (((symbol-function 'elpaca<-create)
+               (lambda (order)
+                 (let ((id (elpaca--first order)))
+                   (cond
+                    ;; Creating cond-let simulates another package's
+                    ;; dependency queueing committing E-llama mid-dolist
+                    ;; (e.g., its process sentinel running during a
+                    ;; blocking menu lookup).
+                    ((eq id 'cond-let)
+                     (setq e-llama-stub
+                           (elpaca<--create :id 'llama :package "llama"))
+                     (elpaca--set-status e-llama-stub 'queued)
+                     (setf (alist-get 'llama (elpaca-q<-elpacas (car elpaca--queues)))
+                           e-llama-stub)
+                     (elpaca<--create :id id :package (symbol-name id)
+                                      :declaration order))
+                    ((eq id 'llama)
+                     (cl-incf llama-creates)
+                     (elpaca<--create :id id :package (symbol-name id)
+                                      :declaration order))))))
+             ((symbol-function 'elpaca--process)
+               (lambda (e) (push e processed))))
+      (elpaca-queue-dependencies e-magit))
+    ;; llama was committed mid-dolist: it must be reused, not re-created.
+    (should (= 0 llama-creates))
+    (should (eq e-llama-stub (cdr (assq 'llama (elpaca--queued)))))
+    ;; magit blocks on both dependencies.
+    (should (gethash '(finished . cond-let) elpaca--conditions))
+    (should (gethash '(finished . llama) elpaca--conditions))
+    ;; Only the newly enqueued cond-let is processed; the reused dep is not.
+    (should (= 1 (length processed)))))
+
 (ert-deftest elpaca--main-file-missing-source-dir ()
   "Signal elpaca-error with a readable message when source dir is missing."
   (let* ((src (expand-file-name "elpaca-tests-missing-src" temporary-file-directory))
