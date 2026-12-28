@@ -184,6 +184,49 @@
       (should (member "step elpaca-tests--erroring-step error: boom" messages))
       (should (member "Unhandled error in elpaca-tests--erroring-step: boom" messages)))))
 
+(defun elpaca-tests--queue (ids)
+  "Return a queue of packages IDS, each with a single build step, which fails."
+  (let ((q (elpaca-tests--make-init-queue)))
+    (setf (elpaca-q<-elpacas q)
+          (mapcar (lambda (id)
+                    (cons id (elpaca<--create :id id :package (symbol-name id) :queue-id 0 :status 'queued
+                                              :build-steps (list #'elpaca-tests--erroring-step))))
+                  ids))
+    q))
+
+(ert-deftest elpaca-resolve-reaches-every-waiter ()
+  "A waiter's failure does not keep the others from failing or continuing."
+  (dolist (reason '(nil "base failed"))
+    (let* ((ids '(a b c))
+           (elpaca-queue-limit nil)
+           (elpaca--queues (list (elpaca-tests--queue ids)))
+           (elpaca--conditions (make-hash-table :test #'equal))
+           (elpaca--event-log nil))
+      (dolist (id ids) (elpaca-block-until (elpaca-get id) 'finished 'base))
+      (elpaca-resolve 'finished 'base reason)
+      (should (equal '(failed failed failed)
+                     (mapcar (lambda (id) (elpaca<-status (elpaca-get id))) ids))))))
+
+(ert-deftest elpaca-failure-releases-throttled ()
+  "Throttled packages start when the packages holding the slots fail."
+  (let* ((ids '(a b c d))
+         (elpaca-queue-limit 1)
+         (elpaca--queues (list (elpaca-tests--queue ids)))
+         (elpaca--conditions (make-hash-table :test #'equal))
+         (elpaca--event-log nil)
+         (elpaca-queue-finish-functions nil)
+         (elpaca-post-queue-hook nil)
+         (elpaca--post-queues-hook nil)
+         (elpaca-after-init-time (current-time)))
+    (setf (elpaca<-status (elpaca-get 'a)) 'active)
+    (dolist (id (cdr ids)) (elpaca-block-until (elpaca-get id) 'package-throttled 0))
+    (should-error (elpaca--fail (elpaca-get 'a) "boom") :type 'elpaca-build-error)
+    (should (equal '(failed failed failed failed)
+                   (mapcar (lambda (id) (elpaca<-status (elpaca-get id))) ids)))
+    ;; The first failure is still recorded.
+    (should (cl-find "boom" (elpaca-event-log 'a) :test #'equal
+                     :key (lambda (event) (plist-get (elpaca-event<-payload event) :info))))))
+
 (ert-deftest elpaca-finalize-queue-defers-after-init-until-emacs-finishes-init ()
   "Do not run `elpaca-after-init-hook' before Emacs sets `after-init-time'."
   (let* ((after-init-time nil)

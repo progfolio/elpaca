@@ -370,16 +370,20 @@ waiting Es are failed.  Otherwise all waiting Es are unblocked."
                 (setf (gethash other-key elpaca--conditions)
                       (delq e (gethash other-key elpaca--conditions)))))
             (setf (elpaca<-conditions e) nil)
-            (elpaca--fail e (format "Condition (%S . %S) failed: %s" type value reason)))
+            ;; E's failure must not leave the other waiting Es blocked.
+            (ignore-error elpaca-build-error
+              (elpaca--fail e (format "Condition (%S . %S) failed: %s" type value reason))))
         (dolist (e waiting)
           (setf (elpaca<-conditions e)
                 (cl-remove key (elpaca<-conditions e) :test #'equal))
           (elpaca-note e (format "Condition (%S . %S) satisfied" type value)
                        :face 'elpaca-finished)
           (unless (elpaca<-conditions e)
-            (if (elpaca<-current-step e)
-                (elpaca--set-status e 'active)
-              (elpaca-continue e))))))))
+            ;; Nor must E failing as it continues.
+            (ignore-error elpaca-build-error
+              (if (elpaca<-current-step e)
+                  (elpaca--set-status e 'active)
+                (elpaca-continue e)))))))))
 
 (defun elpaca-merge-plists (&rest plists)
   "Return plist with set of unique keys from PLISTS.
@@ -2061,8 +2065,9 @@ by `elpaca-resolve' rather than being set active by `elpaca-continue' itself."
 
 (defun elpaca--release-throttled (e)
   "Release throttled packages in E's queue up to `elpaca-queue-limit'.
-Called on `finished' and `blocked' status transitions so that a slot
-opened by a package finishing or blocking on deps is immediately filled."
+Called on `finished', `failed' and `blocked' status transitions so that a
+slot opened by a package finishing, failing or blocking on deps is
+immediately filled."
   (when-let* ((q (elpaca--q e))
               (q-id (elpaca-q<-id q))
               (key (cons 'package-throttled q-id)))
@@ -2080,11 +2085,13 @@ opened by a package finishing or blocking on deps is immediately filled."
                     (setf (elpaca<-conditions waiter)
                           (cl-remove key (elpaca<-conditions waiter) :test #'equal))
                     (unless (elpaca<-conditions waiter)
-                      (if (elpaca<-current-step waiter)
-                          ;; Only set status for packages throttled mid-build.
-                          (elpaca--set-status waiter 'active)
-                        ;; Call `elpaca-continue' directly for package throttled pre-build.
-                        (elpaca-continue waiter))))))))
+                      ;; WAITER's failure must not interrupt E's transition.
+                      (ignore-error elpaca-build-error
+                        (if (elpaca<-current-step waiter)
+                            ;; Only set status for packages throttled mid-build.
+                            (elpaca--set-status waiter 'active)
+                          ;; Call `elpaca-continue' directly for package throttled pre-build.
+                          (elpaca-continue waiter)))))))))
 
 (defun elpaca--check-queue-completion (e)
   "Finalize E's queue and run hooks when all packages reach a terminal status."
@@ -2108,6 +2115,7 @@ opened by a package finishing or blocking on deps is immediately filled."
   (elpaca-subscribe 'failed   #'elpaca--resolve-failed)
   (elpaca-subscribe 'active   #'elpaca--continue-if-active)
   (elpaca-subscribe 'finished #'elpaca--release-throttled)
+  (elpaca-subscribe 'failed   #'elpaca--release-throttled)
   (elpaca-subscribe 'blocked  #'elpaca--release-throttled)
   (elpaca-subscribe 'finished #'elpaca--check-queue-completion)
   (elpaca-subscribe 'failed   #'elpaca--check-queue-completion)
