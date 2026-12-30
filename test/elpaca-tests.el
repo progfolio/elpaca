@@ -215,6 +215,44 @@
     (should-not hook-ran)
     (should-not elpaca-after-init-time)))
 
+(ert-deftest elpaca-log-fit-columns ()
+  "Log columns fit content and windows, and respect manual widths."
+  (require 'elpaca-log)
+  (save-window-excursion
+    (with-temp-buffer
+      (elpaca-log-mode)
+      (cl-flet ((fit (info)
+                  (setq tabulated-list-entries `((id ["package" "finished" ,info "00.000000"])))
+                  (elpaca-ui--print)
+                  (elpaca-log--column-widths)))
+        (should (equal (fit "short") '(9 8 6 9)))
+        (should (= (nth 2 (fit (make-string 500 ?x))) 80))
+        (switch-to-buffer (current-buffer))
+        (should (= (+ 3 (apply #'+ (fit (make-string 500 ?x)))) (window-max-chars-per-line)))
+        (goto-char (point-min))
+        (forward-line 1)
+        (tabulated-list-widen-current-column 5)
+        (should (equal (fit "short") '(14 8 6 9)))
+        (split-window-right -20)
+        (should (= (nth 2 (fit (make-string 500 ?x))) 20))))))
+
+(ert-deftest elpaca-log-fit-columns-keeps-point ()
+  "Point stays on the same entry when column widths change."
+  (require 'elpaca-log)
+  (with-temp-buffer
+    (elpaca-log-mode)
+    (setq tabulated-list-sort-key nil
+          tabulated-list-entries
+          (cl-loop for id from 1 to 9 collect `(,id ["package" "busy" "info" "00.000000"])))
+    (elpaca-ui--print)
+    (goto-char (point-min))
+    (while (not (eql (tabulated-list-get-id) 7)) (forward-line 1))
+    (setq tabulated-list-entries
+          `(,@tabulated-list-entries (10 ["longer-package-name" "busy" "info" "00.000000"])))
+    (elpaca-ui--print)
+    (should (= (car (elpaca-log--column-widths)) 21))
+    (should (eql (tabulated-list-get-id) 7))))
+
 (provide 'elpaca-tests)
 ;; Local Variables:
 ;; no-byte-compile: t

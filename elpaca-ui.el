@@ -190,6 +190,7 @@ It receives one argument, the parsed search query list.")
   "Function responsible for returning the UI buffer's `tabulated-list-entries'.")
 (defvar-local elpaca-ui-entries nil "List of table entries.")
 (defvar-local elpaca-ui--history nil "History for `elpaca-ui' minibuffer.")
+(defvar elpaca-ui--before-print-hook nil "Hook run before `elpaca-ui--print' prints the table.")
 (defvar elpaca-ui--pbh-cache nil "Progress bar help echo cache.")
 (defvar elpaca-ui--pbh-timer nil "Progress bar help echo timer.")
 
@@ -404,9 +405,16 @@ Called in `jit-lock-functions', which see."
 (defun elpaca-ui--print ()
   "Print table entries."
   (when-let* (((derived-mode-p 'elpaca-ui-mode))
-              (p (point)))
+              (line (count-lines (point-min) (line-beginning-position)))
+              (offset (- (point) (line-beginning-position))))
+    (run-hooks 'elpaca-ui--before-print-hook)
     (tabulated-list-print)
-    (goto-char (if elpaca-ui-tail-mode (point-max) p))))
+    (if elpaca-ui-tail-mode
+        (goto-char (point-max))
+      ;; Column widths may have changed, so restore point by line.
+      (goto-char (point-min))
+      (forward-line line)
+      (goto-char (min (+ (point) offset) (line-end-position))))))
 
 (defun elpaca-ui-show-hidden-rows (&optional n)
   "Append rows up to N times `elpaca-ui-row-limit'."
