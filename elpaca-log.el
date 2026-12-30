@@ -238,6 +238,49 @@ It must accept a package ID symbol and REF string as its first two arguments."
   (time-less-p (get-text-property 0 'time (aref (cadr a) 3))
                (get-text-property 0 'time (aref (cadr b) 3))))
 
+(defvar-local elpaca-log--fitted-widths nil "Column widths last set by Elpaca.")
+
+(defun elpaca-log--column-widths ()
+  "Return list of current column widths."
+  (mapcar #'cadr tabulated-list-format))
+
+(defun elpaca-log--fit-columns ()
+  "Fit columns to their content, limiting Info to the available window width.
+Leave alone any column whose width the user has changed."
+  (when (and tabulated-list-entries
+             (= (length tabulated-list-format) (length elpaca-log--fitted-widths)))
+    (let* ((current (elpaca-log--column-widths))
+           (fit-p (cl-mapcar #'eql current elpaca-log--fitted-widths))
+           (widths
+            (cl-loop for (name) across tabulated-list-format
+                     for i from 0
+                     for width in current
+                     for content = (cl-loop for (_ cols) in tabulated-list-entries
+                                            maximize (string-width (aref cols i)))
+                     collect (cond ((not (nth i fit-p)) width)
+                                   ;; Leave room for the mark prefix.
+                                   ((= i 0) (+ 2 (max (string-width name) content)))
+                                   ;; Leave room for the sort indicator.
+                                   (t (max (+ 2 (string-width name)) content)))))
+           (windows (get-buffer-window-list nil nil t))
+           (limit (if windows
+                      (- (apply #'min (mapcar #'window-max-chars-per-line windows))
+                         (- (apply #'+ widths) (nth 2 widths))
+                         (1- (length widths)) ; Padding between columns.
+                         tabulated-list-padding)
+                    80)))
+      (when (nth 2 fit-p)
+        (setf (nth 2 widths) (min (nth 2 widths) (max 20 limit))))
+      (unless (equal widths current)
+        (setq tabulated-list-format
+              (cl-loop for (name _ . rest) across tabulated-list-format
+                       for width in widths
+                       vconcat (list (cl-list* name width rest)))
+              elpaca-log--fitted-widths
+              (cl-mapcar (lambda (fit width fitted) (if fit width fitted))
+                         fit-p widths elpaca-log--fitted-widths))
+        (tabulated-list-init-header)))))
+
 (defvar elpaca-log--update-timer nil "Debounce timer for log buffer updates.")
 
 (defun elpaca-log--on-status-change (_e)
@@ -279,7 +322,9 @@ It must accept a package ID symbol and REF string as its first two arguments."
         elpaca-ui-default-query elpaca-log-default-search-query
         elpaca-ui--history 'elpaca-log--history
         tabulated-list-use-header-line nil
-        tabulated-list-sort-key '("Time"))
+        tabulated-list-sort-key '("Time")
+        elpaca-log--fitted-widths (elpaca-log--column-widths))
+  (add-hook 'elpaca-ui--before-print-hook #'elpaca-log--fit-columns nil t)
   (setq-local elpaca-ui-search-tags (append elpaca-ui-search-tags elpaca-log-search-tags))
   (tabulated-list-init-header))
 
@@ -290,8 +335,11 @@ Otherwise return log buffer string."
   (interactive (list nil t))
   (with-current-buffer (get-buffer-create elpaca-log-buffer)
     (unless (derived-mode-p 'elpaca-log-mode) (elpaca-log-mode))
+    ;; Display the buffer first so that columns are fit to its window.
+    (when interactive
+      (pop-to-buffer elpaca-log-buffer '((display-buffer-reuse-window display-buffer-same-window))))
     (elpaca-ui--update-search-query (current-buffer) (or query elpaca-ui-search-query))
-    (if interactive (pop-to-buffer elpaca-log-buffer '((display-buffer-reuse-window display-buffer-same-window)))
+    (unless interactive
       (buffer-substring-no-properties (save-excursion (goto-char (point-min)) (line-end-position)) (point-max)))))
 
 (cl-defgeneric elpaca--log-updates (e) "Log E's updates."
