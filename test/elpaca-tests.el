@@ -227,6 +227,85 @@
     (should (cl-find "boom" (elpaca-event-log 'a) :test #'equal
                      :key (lambda (event) (plist-get (elpaca-event<-payload event) :info))))))
 
+;; Only its presence among the build steps matters.
+(defun elpaca-tests--pending-step (_e)
+  "Do nothing, as a step that has started a process.")
+
+(ert-deftest elpaca-failure-is-final ()
+  "A failed package does not continue once its other dependencies finish."
+  (let* ((elpaca-queue-limit nil)
+         (elpaca--queues (list (elpaca-tests--queue '(top a b))))
+         (elpaca--conditions (make-hash-table :test #'equal))
+         (elpaca--event-log nil)
+         (top (elpaca-get 'top)))
+    (setf (elpaca<-current-step top) #'elpaca-queue-dependencies
+          (elpaca<-build-steps top) (list #'elpaca-tests--pending-step))
+    (elpaca-block-until top 'finished 'a)
+    (elpaca-block-until top 'finished 'b)
+    (should-error (elpaca--fail top "boom") :type 'elpaca-build-error)
+    (elpaca-resolve 'finished 'a)
+    (elpaca-resolve 'finished 'b)
+    (should (eq 'failed (elpaca<-status top)))
+    (should (equal (list #'elpaca-tests--pending-step) (elpaca<-build-steps top)))))
+
+(ert-deftest elpaca-resolve-skips-failed-waiters ()
+  "A waiter which fails another one waiting for the same package ends it."
+  (let* ((elpaca-queue-limit nil)
+         (elpaca--queues (list (elpaca-tests--queue '(base a b))))
+         (elpaca--conditions (make-hash-table :test #'equal))
+         (elpaca--event-log nil)
+         (b (elpaca-get 'b)))
+    (setf (elpaca<-current-step b) #'elpaca-queue-dependencies
+          (elpaca<-build-steps b) (list #'elpaca-tests--pending-step))
+    (elpaca-block-until b 'finished 'a)
+    (elpaca-block-until b 'finished 'base)
+    (elpaca-block-until (elpaca-get 'a) 'finished 'base)
+    (elpaca-resolve 'finished 'base)
+    (should (eq 'failed (elpaca<-status (elpaca-get 'a))))
+    (should (eq 'failed (elpaca<-status b)))
+    (should (equal (list #'elpaca-tests--pending-step) (elpaca<-build-steps b)))))
+
+(ert-deftest elpaca-process-queues-starts-every-package ()
+  "A package which fails as it starts does not keep the others from starting."
+  (let* ((ids '(a b c))
+         (elpaca-queue-limit nil)
+         (elpaca--queues (list (elpaca-tests--queue ids)))
+         (elpaca--conditions (make-hash-table :test #'equal))
+         (elpaca--event-log nil)
+         (elpaca-queue-finish-functions nil)
+         (elpaca-post-queue-hook nil)
+         (elpaca--post-queues-hook nil)
+         (elpaca-after-init-time (current-time)))
+    (elpaca-process-queues)
+    (should (equal '(failed failed failed)
+                   (mapcar (lambda (id) (elpaca<-status (elpaca-get id))) ids)))))
+
+(ert-deftest elpaca-queue-dependencies-processes-every-dependency ()
+  "Each dependency that a package queues starts, whichever of them fails."
+  ;; A dependency which failed before, and one which fails as it starts.
+  (dolist (failed '(b nil))
+    (let* ((q (elpaca-tests--queue '(top)))
+           (elpaca-queue-limit nil)
+           (elpaca--queues (list q))
+           (elpaca--conditions (make-hash-table :test #'equal))
+           (elpaca--event-log nil)
+           (elpaca-queue-finish-functions nil)
+           (elpaca-post-queue-hook nil)
+           (elpaca--post-queues-hook nil)
+           (elpaca-after-init-time (current-time))
+           (top (elpaca-get 'top)))
+      (setf (elpaca<-build-steps top) (list #'elpaca-queue-dependencies)
+            (elpaca<-dependencies top) '((a "1") (b "1") (c "1")))
+      (cl-letf (((symbol-function 'elpaca--enqueue)
+                 (lambda (id &rest _)
+                   (let ((d (alist-get id (elpaca-q<-elpacas (elpaca-tests--queue (list id))))))
+                     (when (eq id failed) (setf (elpaca<-status d) 'failed))
+                     (push (cons id d) (elpaca-q<-elpacas q))
+                     d))))
+        (elpaca-continue top))
+      (should-not (cl-remove 'failed (mapcar (lambda (it) (elpaca<-status (cdr it)))
+                                             (elpaca-q<-elpacas q)))))))
+
 (ert-deftest elpaca-finalize-queue-defers-after-init-until-emacs-finishes-init ()
   "Do not run `elpaca-after-init-hook' before Emacs sets `after-init-time'."
   (let* ((after-init-time nil)

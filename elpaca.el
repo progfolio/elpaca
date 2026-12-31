@@ -363,13 +363,6 @@ waiting Es are failed.  Otherwise all waiting Es are unblocked."
       (remhash key elpaca--conditions)
       (if reason
           (dolist (e waiting)
-            ;; Clean up ALL remaining conditions so the package transitions
-            ;; cleanly to failed rather than staying partially blocked.
-            (dolist (other-key (elpaca<-conditions e))
-              (unless (equal other-key key)
-                (setf (gethash other-key elpaca--conditions)
-                      (delq e (gethash other-key elpaca--conditions)))))
-            (setf (elpaca<-conditions e) nil)
             ;; E's failure must not leave the other waiting Es blocked.
             (ignore-error elpaca-build-error
               (elpaca--fail e (format "Condition (%S . %S) failed: %s" type value reason))))
@@ -378,7 +371,8 @@ waiting Es are failed.  Otherwise all waiting Es are unblocked."
                 (cl-remove key (elpaca<-conditions e) :test #'equal))
           (elpaca-note e (format "Condition (%S . %S) satisfied" type value)
                        :face 'elpaca-finished)
-          (unless (elpaca<-conditions e)
+          ;; An E before this one can have failed it.
+          (unless (or (elpaca<-conditions e) (eq (elpaca<-status e) 'failed))
             ;; Nor must E failing as it continues.
             (ignore-error elpaca-build-error
               (if (elpaca<-current-step e)
@@ -780,6 +774,11 @@ The first function, if any, which returns non-nil is used." :type 'hook)
     (when-let* ((p (elpaca<-process e)))
       (delete-process p))
     (setf (alist-get (elpaca<-id e) (elpaca-q<-forms (elpaca--q e)) nil t) nil)
+    ;; Otherwise E would continue once the packages it waits for finish.
+    (dolist (key (elpaca<-conditions e))
+      (setf (gethash key elpaca--conditions)
+            (delq e (gethash key elpaca--conditions))))
+    (setf (elpaca<-conditions e) nil)
     (elpaca--set-status e 'failed)
     (when reason (elpaca-note e reason :face 'elpaca-failed))
     (signal 'elpaca-build-error (list (elpaca<-id e) reason))))
@@ -1366,6 +1365,11 @@ If RECACHE is non-nil, do not use cached dependencies."
   "Process E."
   (when (eq (elpaca<-status e) 'queued) (elpaca-continue e)))
 
+(defun elpaca--process-all (es)
+  "Process each of ES, even when others fail as they start."
+  (dolist (e es)
+    (ignore-error elpaca-build-error (elpaca--process e))))
+
 (defun elpaca-queue-dependencies (e)
   "Queue E's dependencies."
   (let ((dependencies (cl-loop for (id . _) in (elpaca--dependencies e)
@@ -1380,25 +1384,27 @@ If RECACHE is non-nil, do not use cached dependencies."
              (enqueued (elpaca--queued))
              (finished 0)
              pending)
-        (dolist (dep-id dependencies)
-          (let* ((queued-dep (elpaca-alist-get dep-id enqueued))
-                 (d (or queued-dep (elpaca--enqueue dep-id q)))
-                 (d-status (elpaca<-status d)))
-            (when (eq d-status 'failed)
-              (elpaca--fail e (format "failed dependency: %s" dep-id)))
-            (when (and queued-dep (> (elpaca<-queue-id d) q-id))
-              (elpaca--fail d (format "dependent %S in past queue" e-id)))
-            (cl-pushnew e-id (elpaca<-dependents d))
-            (when (and e-builtp (not (elpaca<-builtp d)))
-              (cl-pushnew #'elpaca-check-version (elpaca<-build-steps e)))
-            (if (eq d-status 'finished)
-                (cl-incf finished)
-              (unless queued-dep (push d pending))
-              (elpaca-block-until e 'finished dep-id))))
-        (if (= finished (length dependencies))
-            (progn (elpaca-note e "Dependencies finished")
-                   (elpaca-continue e))
-          (mapc #'elpaca--process (nreverse pending)))))))
+        (unwind-protect
+            (dolist (dep-id dependencies)
+              (let* ((queued-dep (elpaca-alist-get dep-id enqueued))
+                     (d (or queued-dep (elpaca--enqueue dep-id q)))
+                     (d-status (elpaca<-status d)))
+                (when (eq d-status 'failed)
+                  (elpaca--fail e (format "failed dependency: %s" dep-id)))
+                (when (and queued-dep (> (elpaca<-queue-id d) q-id))
+                  (elpaca--fail d (format "dependent %S in past queue" e-id)))
+                (cl-pushnew e-id (elpaca<-dependents d))
+                (when (and e-builtp (not (elpaca<-builtp d)))
+                  (cl-pushnew #'elpaca-check-version (elpaca<-build-steps e)))
+                (if (eq d-status 'finished)
+                    (cl-incf finished)
+                  (unless queued-dep (push d pending))
+                  (elpaca-block-until e 'finished dep-id))))
+          ;; The queue waits for these, even when E failed.
+          (elpaca--process-all (nreverse pending)))
+        (when (= finished (length dependencies))
+          (elpaca-note e "Dependencies finished")
+          (elpaca-continue e))))))
 
 (defun elpaca-generate-autoloads (package dir)
   "Generate autoloads in DIR for PACKAGE."
@@ -1652,7 +1658,7 @@ When INTERACTIVE is non-nil, immediately process ORDER, otherwise queue ORDER."
              always (memq (elpaca<-status e) '(finished failed)))
     (when-let* ((next (nth (1+ (elpaca-q<-id q)) (reverse elpaca--queues))))
       (elpaca--process-queue next)))
-   (t (mapc #'elpaca--process (reverse (mapcar #'cdr (elpaca-q<-elpacas q)))))))
+   (t (elpaca--process-all (reverse (mapcar #'cdr (elpaca-q<-elpacas q)))))))
 
 ;;;###autoload
 (defun elpaca-process-queues (&optional filter)
