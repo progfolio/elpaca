@@ -12,6 +12,9 @@ clean:
 compile: *.el
 	$(EMACS) -Q --batch -L . -f batch-byte-compile *.el
 
+%.elc: %.el
+	$(EMACS) -Q --batch -L . -f batch-byte-compile $<
+
 .PHONY: test
 test: elpaca.elc
 	$(EMACS) -Q --batch -L . -l ert -l ./test/elpaca-tests.el \
