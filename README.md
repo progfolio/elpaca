@@ -24,6 +24,11 @@ This repository ships [agent skills](./.agents/skills/README.md) that help an AI
 An agent can't replace a bug report. Before opening an issue, run `M-x elpaca-version` and reproduce the problem with `elpaca-test`, as described in the [wiki](https://github.com/progfolio/elpaca/wiki/Troubleshooting).
 
 
+# Development
+
+Run `make test` for the offline ERT suite. To test across the full supported version range, use `make test-all` (every Emacs binary on this machine) or `make test-matrix` (Emacs 27.1 through 31.1 in podman containers). Continuous integration runs the same `scripts/test-emacs` stages on every supported version.
+
+
 # Video Tour
 
 <p align="center"><a href="https://www.youtube.com/watch?v=5Ud-TE3iIQY"><img src="./images/elpaca-manager-install.gif"/></a></p>
