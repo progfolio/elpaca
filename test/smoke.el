@@ -26,7 +26,8 @@
 ;; fixture package from a local git repo, and asserts the fixture is built
 ;; and callable.  No network access.  Exit 0 and print SMOKE PASS on
 ;; success; exit 1 with the child Emacs's output dumped to stderr on
-;; failure.
+;; failure.  The temp environment is deleted after the run unless
+;; ELPACA_SMOKE_KEEP is set, on success and on failure alike.
 ;;
 ;; Environment:
 ;;   ELPACA_SMOKE_FAIL_FIXTURE=1  point the fixture recipe at a nonexistent
@@ -46,17 +47,26 @@
 (defvar smoke--child-buffer nil
   "Buffer holding the child Emacs's output, for failure dumps.")
 
+(defvar smoke--tmp-root nil
+  "Temp root of the current run, deleted on success AND failure
+unless `ELPACA_SMOKE_KEEP' is set.")
+
 (defun smoke--fail (reason &optional buf)
   "Dump BUFFER (default: child buffer) and REASON to stderr, then exit 1.
 
 Batch Emacs `message' writes to stderr, which is where the smoke
-contract puts failure output."
+contract puts failure output.  The temp environment is deleted
+first unless `ELPACA_SMOKE_KEEP' is set; use that to keep the
+artifacts of a failing run."
   (let ((buf (or buf smoke--child-buffer)))
     (when (and buf (buffer-live-p buf))
       (with-current-buffer buf
         (message "%s"
                  (buffer-substring-no-properties (point-min) (point-max)))))
     (message "SMOKE FAIL: %s" reason)
+    (unless (getenv "ELPACA_SMOKE_KEEP")
+      (when (and smoke--tmp-root (file-directory-p smoke--tmp-root))
+        (delete-directory smoke--tmp-root 'recursive)))
     (kill-emacs 1)))
 
 (defun smoke--setup-git-identity (dir)
@@ -113,7 +123,8 @@ collide with the lowercase word fixture elsewhere in the template."
          (fixture (expand-file-name "fixture" tmp-root))
          (emacs-home (expand-file-name "emacs-home" tmp-root))
          (child-buf (get-buffer-create " *elpaca-smoke-child*")))
-    (setq smoke--child-buffer child-buf)
+    (setq smoke--child-buffer child-buf
+          smoke--tmp-root tmp-root)
     (message "elpaca smoke: Emacs %s" emacs-version)
     (message "elpaca smoke: temp dir %s" tmp-root)
     ;; Git identity before any git command runs.
