@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# scripts/test-emacs --- run Elpaca's compile/unit/smoke stages against one
+# or more Emacs binaries.
+#
+# Exit 0 iff every (binary, stage) cell passes.
+#
+# Usage: scripts/test-emacs [--emacs BIN]... [--stage compile|unit|smoke|all]
+#                           [--strict-warnings] [--containers [VERS...]]
+#
+# With neither --emacs nor --containers, binaries are auto-detected from PATH
+# and /usr/local/bin, deduped by reported version.
+#
+# Env: ELPACA_TEST_LOG_DIR --- log directory, one file per (version, stage)
+# cell (default: a fresh mktemp -d).  CI sets this to upload logs as
+# artifacts on failure.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+
+usage () {
+  cat <<EOF
+Usage: scripts/test-emacs [OPTIONS]
+
+Options:
+  --emacs BIN            Emacs binary to test (repeatable).
+  --stage STAGE          compile, unit, smoke, or all (default: all).
+  --strict-warnings      Fail a cell whose log contains any 'Warning' line.
+  --containers [VERS...] Test containerized Emacs versions via podman
+                         (silex/emacs images).  Default versions:
+                         27.1 27.2 28.2 29.4 30.2 31.1
+  -h, --help             Show this help and exit.
+
+With neither --emacs nor --containers, Emacs binaries are auto-detected
+from PATH and /usr/local/bin.  Logs are written to \$ELPACA_TEST_LOG_DIR
+(default: a fresh mktemp -d), one file per (version, stage) cell.
+EOF
+}
+
+# ---------------------------------------------------------------- arguments
+
+emacs_bins=()
+container_versions=()
+stage="all"
+strict=""
+want_containers=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --emacs)
+      [[ $# -ge 2 ]] || { echo "error: --emacs requires an argument" >&2; exit 2; }
+      emacs_bins+=("$2"); shift 2 ;;
+    --stage)
+      [[ $# -ge 2 ]] || { echo "error: --stage requires an argument" >&2; exit 2; }
+      stage="$2"; shift 2 ;;
+    --strict-warnings)
+      strict=1; shift ;;
+    --containers)
+      want_containers=1; shift
+      # Optional versions follow until the next flag.
+      while [[ $# -gt 0 && "$1" != -* ]]; do
+        container_versions+=("$1"); shift
+      done ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2; exit 2 ;;
+  esac
+done
+
+case "$stage" in
+  compile|unit|smoke|all) ;;
+  *) echo "error: invalid stage: $stage (want compile, unit, smoke, or all)" >&2
+     exit 2 ;;
+esac
+
+if [[ -n "$want_containers" && ${#emacs_bins[@]} -gt 0 ]]; then
+  echo "error: --emacs and --containers are mutually exclusive" >&2
+  exit 2
+fi
+
+# ------------------------------------------------------------------- setup
+
+if [[ -n "${ELPACA_TEST_LOG_DIR:-}" ]]; then
+  log_dir="$ELPACA_TEST_LOG_DIR"
+  mkdir -p "$log_dir"
+else
+  log_dir="$(mktemp -d)"
+fi
+
+# Git identity (Review Focus #3): fresh containers and CI runners have none;
+# supply it through env vars, which every git subprocess inherits.  No
+# config-file writes.
+if ! git -C "$repo_root" config user.email >/dev/null 2>&1; then
+  export GIT_AUTHOR_NAME="Elpaca CI" GIT_AUTHOR_EMAIL="ci@elpaca.invalid"
+  export GIT_COMMITTER_NAME="Elpaca CI" GIT_COMMITTER_EMAIL="ci@elpaca.invalid"
+fi
+
+emacs_version () {  # $1 = binary; empty when it cannot report one
+  # Note: batch --eval does NOT print expression values; princ does.  -Q so
+  # a user init cannot pollute stdout.
+  "$1" -Q --batch --eval '(princ emacs-version)' 2>/dev/null
+}
+
+emacs_major () {
+  "$1" -Q --batch --eval '(princ emacs-major-version)' 2>/dev/null
+}
+
+# ---------------------------------------------------------------- container mode
+
+if [[ -n "$want_containers" ]]; then
+  echo "container mode not implemented yet" >&2
+  exit 2
+fi
+
+# ------------------------------------------------------------ binary selection
+
+declare -a run_versions=() run_bins=()
+
+if [[ ${#emacs_bins[@]} -gt 0 ]]; then
+  for bin in "${emacs_bins[@]}"; do
+    ver="$(emacs_version "$bin")"
+    if [[ -z "$ver" ]]; then
+      echo "error: $bin cannot report its Emacs version" >&2
+      exit 1
+    fi
+    run_versions+=("$ver"); run_bins+=("$bin")
+  done
+else
+  # Auto-detect: plain `emacs` before versioned names; dedupe by reported
+  # version, first occurrence wins.
+  declare -A seen_versions=()
+  pathdirs=(); IFS=':' read -r -a pathdirs <<< "$PATH"
+  for pat in emacs 'emacs-*'; do
+    for dir in "${pathdirs[@]}" /usr/local/bin; do
+      [[ -d "$dir" ]] || continue
+      for bin in "$dir"/$pat; do
+        [[ -x "$bin" ]] || continue
+        ver="$(emacs_version "$bin")"
+        [[ -n "$ver" ]] || continue
+        if [[ -z "${seen_versions[$ver]:-}" ]]; then
+          seen_versions[$ver]=1
+          run_versions+=("$ver"); run_bins+=("$bin")
+        fi
+      done
+    done
+  done
+  if [[ ${#run_versions[@]} -gt 0 ]]; then
+    echo "Detected Emacs binaries:"
+    for i in "${!run_versions[@]}"; do
+      printf '  %s -> %s\n' "${run_versions[$i]}" "${run_bins[$i]}"
+    done
+  fi
+fi
+
+if [[ ${#run_versions[@]} -eq 0 ]]; then
+  echo "error: no Emacs binaries to test" >&2
+  exit 1
+fi
+
+case "$stage" in
+  all) stages=(compile unit smoke) ;;
+  *)   stages=("$stage") ;;
+esac
+
+# ---------------------------------------------------------------- stage cells
+
+# run_cell BIN VERSION MAJOR STAGE --- sets cell_status.
+run_cell () {
+  local bin="$1" ver="$2" major="$3" st="$4"
+  local log="$log_dir/${ver}-${st}.log"
+  cell_status=0
+  case "$st" in
+    compile)
+      # Compile core sources on every version; extensions/ only on Emacs 30+,
+      # where use-package is bundled (extensions/elpaca-use-package.el
+      # hard-requires it).  touch defeats up-to-date .elc (issue #588).
+      local -a files=("$repo_root"/*.el)
+      (( major >= 30 )) && files+=("$repo_root"/extensions/*.el)
+      touch "${files[@]}"
+      "$bin" -Q --batch -L "$repo_root" -f batch-byte-compile "${files[@]}" \
+        >"$log" 2>&1
+      cell_status=$?
+      if [[ -n "$strict" && $cell_status -eq 0 ]] && grep -q "Warning" "$log"; then
+        cell_status=1
+      fi
+      ;;
+    unit)
+      "$bin" -Q --batch -L "$repo_root" -l ert -l "$repo_root/test/elpaca-tests.el" \
+        --eval "(let ((ert-quiet t)) (ert-run-tests-batch-and-exit))" \
+        >"$log" 2>&1
+      cell_status=$?
+      ;;
+    smoke)
+      "$bin" -Q --batch -L "$repo_root" -l "$repo_root/test/smoke.el" \
+        >"$log" 2>&1
+      cell_status=$?
+      ;;
+  esac
+}
+
+# ------------------------------------------------------------------ run matrix
+
+declare -A results=()
+cell_failures=0
+
+for i in "${!run_versions[@]}"; do
+  ver="${run_versions[$i]}"; bin="${run_bins[$i]}"
+  major="$(emacs_major "$bin")"
+  [[ "$major" =~ ^[0-9]+$ ]] || major=0
+  for st in "${stages[@]}"; do
+    printf '==> %s %s ... ' "$ver" "$st"
+    run_cell "$bin" "$ver" "$major" "$st"
+    if [[ $cell_status -eq 0 ]]; then
+      results["$ver|$st"]="PASS"
+      echo "PASS"
+    else
+      results["$ver|$st"]="FAIL"
+      echo "FAIL (log: $log_dir/${ver}-${st}.log)"
+      cell_failures=1
+    fi
+  done
+done
+
+# ---------------------------------------------------------------- summary
+
+echo
+printf '%-10s | %-7s | %-6s | %-6s\n' "Emacs" "compile" "unit" "smoke"
+for ver in "${run_versions[@]}"; do
+  printf '%-10s | %-7s | %-6s | %-6s\n' "$ver" \
+    "${results["$ver|compile"]:--}" \
+    "${results["$ver|unit"]:--}" \
+    "${results["$ver|smoke"]:--}"
+done
+
+for ver in "${run_versions[@]}"; do
+  for st in "${stages[@]}"; do
+    if [[ "${results["$ver|$st"]:-}" == "FAIL" ]]; then
+      echo
+      echo "--- $ver $st log tail ---"
+      tail -n 30 "$log_dir/${ver}-${st}.log"
+    fi
+  done
+done
+
+echo
+echo "Logs: $log_dir"
+
+exit $cell_failures
