@@ -80,6 +80,11 @@ if [[ -n "$want_containers" && ${#emacs_bins[@]} -gt 0 ]]; then
   exit 2
 fi
 
+case "$stage" in
+  all) stages=(compile unit smoke) ;;
+  *)   stages=("$stage") ;;
+esac
+
 # ------------------------------------------------------------------- setup
 
 if [[ -n "${ELPACA_TEST_LOG_DIR:-}" ]]; then
@@ -107,64 +112,7 @@ emacs_major () {
   "$1" -Q --batch --eval '(princ emacs-major-version)' 2>/dev/null
 }
 
-# ---------------------------------------------------------------- container mode
-
-if [[ -n "$want_containers" ]]; then
-  echo "container mode not implemented yet" >&2
-  exit 2
-fi
-
-# ------------------------------------------------------------ binary selection
-
-declare -a run_versions=() run_bins=()
-
-if [[ ${#emacs_bins[@]} -gt 0 ]]; then
-  for bin in "${emacs_bins[@]}"; do
-    ver="$(emacs_version "$bin")"
-    if [[ -z "$ver" ]]; then
-      echo "error: $bin cannot report its Emacs version" >&2
-      exit 1
-    fi
-    run_versions+=("$ver"); run_bins+=("$bin")
-  done
-else
-  # Auto-detect: plain `emacs` before versioned names; dedupe by reported
-  # version, first occurrence wins.
-  declare -A seen_versions=()
-  pathdirs=(); IFS=':' read -r -a pathdirs <<< "$PATH"
-  for pat in emacs 'emacs-*'; do
-    for dir in "${pathdirs[@]}" /usr/local/bin; do
-      [[ -d "$dir" ]] || continue
-      for bin in "$dir"/$pat; do
-        [[ -x "$bin" ]] || continue
-        ver="$(emacs_version "$bin")"
-        [[ -n "$ver" ]] || continue
-        if [[ -z "${seen_versions[$ver]:-}" ]]; then
-          seen_versions[$ver]=1
-          run_versions+=("$ver"); run_bins+=("$bin")
-        fi
-      done
-    done
-  done
-  if [[ ${#run_versions[@]} -gt 0 ]]; then
-    echo "Detected Emacs binaries:"
-    for i in "${!run_versions[@]}"; do
-      printf '  %s -> %s\n' "${run_versions[$i]}" "${run_bins[$i]}"
-    done
-  fi
-fi
-
-if [[ ${#run_versions[@]} -eq 0 ]]; then
-  echo "error: no Emacs binaries to test" >&2
-  exit 1
-fi
-
-case "$stage" in
-  all) stages=(compile unit smoke) ;;
-  *)   stages=("$stage") ;;
-esac
-
-# ---------------------------------------------------------------- stage cells
+# ------------------------------------------------------------- stage cells
 
 # run_cell BIN VERSION MAJOR STAGE --- sets cell_status.
 run_cell () {
@@ -200,28 +148,129 @@ run_cell () {
   esac
 }
 
-# ------------------------------------------------------------------ run matrix
-
 declare -A results=()
+declare -a run_versions=() run_bins=()
 cell_failures=0
 
-for i in "${!run_versions[@]}"; do
-  ver="${run_versions[$i]}"; bin="${run_bins[$i]}"
-  major="$(emacs_major "$bin")"
-  [[ "$major" =~ ^[0-9]+$ ]] || major=0
-  for st in "${stages[@]}"; do
-    printf '==> %s %s ... ' "$ver" "$st"
-    run_cell "$bin" "$ver" "$major" "$st"
-    if [[ $cell_status -eq 0 ]]; then
-      results["$ver|$st"]="PASS"
-      echo "PASS"
-    else
-      results["$ver|$st"]="FAIL"
-      echo "FAIL (log: $log_dir/${ver}-${st}.log)"
-      cell_failures=1
+# ------------------------------------------------------------- container mode
+
+if [[ -n "$want_containers" ]]; then
+  # Keep in sync with .github/workflows/test.yml matrix (silex bare -ci
+  # tags; 28.2 is the final 28.x).
+  default_container_versions=(27.1 27.2 28.2 29.4 30.2 31.1)
+
+  command -v podman >/dev/null 2>&1 || {
+    echo "error: podman not found on PATH (no docker fallback)" >&2
+    exit 1
+  }
+
+  vers=()
+  if [[ ${#container_versions[@]} -gt 0 ]]; then
+    vers=("${container_versions[@]}")
+  else
+    vers=("${default_container_versions[@]}")
+  fi
+
+  for ver in "${vers[@]}"; do
+    image="silex/emacs:$ver-ci"
+    if ! podman image exists "$image" 2>/dev/null; then
+      echo "note: $image not cached; first run pulls ~300 MB"
     fi
+    # Host work dir: the repo is copied in writable (the compile stage writes
+    # .elc next to sources); /src stays read-only.  HOME=/work/home sidesteps
+    # rootless-podman /root permission issues.
+    work="$(mktemp -d)"
+    run_versions+=("$ver")
+    for st in "${stages[@]}"; do
+      printf '==> container %s %s ... ' "$ver" "$st"
+      podman run --rm \
+        -v "$repo_root:/src:ro" -v "$work:/work" \
+        -e ELPACA_STAGE="$st" -e ELPACA_STRICT="$strict" \
+        -e ELPACA_TEST_LOG_DIR=/work/logs \
+        "$image" \
+        bash -c '
+          set -uo pipefail
+          mkdir -p /work/home /work/elpaca
+          tar -C /src --exclude=./.git --exclude="*.elc" -cf - . | tar -C /work/elpaca -xf -
+          HOME=/work/home /work/elpaca/scripts/test-emacs \
+            --emacs "$(command -v emacs)" --stage "$ELPACA_STAGE" ${ELPACA_STRICT:+--strict-warnings}
+        ' >"$log_dir/container-${ver}-${st}.out" 2>&1
+      cell_status=$?
+      # Make container logs host-visible for the summary tails and artifacts.
+      cp -f "$work"/logs/*.log "$log_dir"/ 2>/dev/null
+      if [[ $cell_status -eq 0 ]]; then
+        results["$ver|$st"]="PASS"
+        echo "PASS"
+      else
+        results["$ver|$st"]="FAIL"
+        echo "FAIL (output: $log_dir/container-${ver}-${st}.out)"
+        cell_failures=1
+      fi
+    done
+    echo "    work dir: $work"
   done
-done
+else
+# ---------------------------------------------------------- native binaries
+
+  if [[ ${#emacs_bins[@]} -gt 0 ]]; then
+    for bin in "${emacs_bins[@]}"; do
+      ver="$(emacs_version "$bin")"
+      if [[ -z "$ver" ]]; then
+        echo "error: $bin cannot report its Emacs version" >&2
+        exit 1
+      fi
+      run_versions+=("$ver"); run_bins+=("$bin")
+    done
+  else
+    # Auto-detect: plain `emacs` before versioned names; dedupe by reported
+    # version, first occurrence wins.
+    declare -A seen_versions=()
+    pathdirs=(); IFS=':' read -r -a pathdirs <<< "$PATH"
+    for pat in emacs 'emacs-*'; do
+      for dir in "${pathdirs[@]}" /usr/local/bin; do
+        [[ -d "$dir" ]] || continue
+        for bin in "$dir"/$pat; do
+          [[ -x "$bin" ]] || continue
+          ver="$(emacs_version "$bin")"
+          [[ -n "$ver" ]] || continue
+          if [[ -z "${seen_versions[$ver]:-}" ]]; then
+            seen_versions[$ver]=1
+            run_versions+=("$ver"); run_bins+=("$bin")
+          fi
+        done
+      done
+    done
+    if [[ ${#run_versions[@]} -gt 0 ]]; then
+      echo "Detected Emacs binaries:"
+      for i in "${!run_versions[@]}"; do
+        printf '  %s -> %s\n' "${run_versions[$i]}" "${run_bins[$i]}"
+      done
+    fi
+  fi
+
+  if [[ ${#run_versions[@]} -eq 0 ]]; then
+    echo "error: no Emacs binaries to test" >&2
+    exit 1
+  fi
+
+  for i in "${!run_versions[@]}"; do
+    ver="${run_versions[$i]}"; bin="${run_bins[$i]}"
+    major="$(emacs_major "$bin")"
+    [[ "$major" =~ ^[0-9]+$ ]] || major=0
+    for st in "${stages[@]}"; do
+      printf '==> %s %s ... ' "$ver" "$st"
+      run_cell "$bin" "$ver" "$major" "$st"
+      if [[ $cell_status -eq 0 ]]; then
+        results["$ver|$st"]="PASS"
+        echo "PASS"
+      else
+        results["$ver|$st"]="FAIL"
+        echo "FAIL (log: $log_dir/${ver}-${st}.log)"
+        cell_failures=1
+      fi
+    done
+  done
+fi
 
 # ---------------------------------------------------------------- summary
 
@@ -239,7 +288,12 @@ for ver in "${run_versions[@]}"; do
     if [[ "${results["$ver|$st"]:-}" == "FAIL" ]]; then
       echo
       echo "--- $ver $st log tail ---"
-      tail -n 30 "$log_dir/${ver}-${st}.log"
+      if [[ -f "$log_dir/${ver}-${st}.log" ]]; then
+        tail -n 30 "$log_dir/${ver}-${st}.log"
+      else
+        cat "$log_dir/container-${ver}-${st}.out" 2>/dev/null \
+          || echo "(no log captured)"
+      fi
     fi
   done
 done

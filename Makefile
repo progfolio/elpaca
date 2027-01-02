@@ -24,6 +24,10 @@ test: elpaca.elc
 test-all:
 	scripts/test-emacs
 
+.PHONY: test-matrix
+test-matrix:
+	scripts/test-emacs --containers
+
 .PHONY: smoke
 smoke:
 	$(EMACS) -Q --batch -L . -l test/smoke.el
